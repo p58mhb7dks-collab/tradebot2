@@ -1,12 +1,13 @@
-// Walk-forward-Backtest v2: testet 15-Minuten- und 1-Stunden-Kerzen über ca. 1 Jahr.
+// Walk-forward-Backtest v2: testet 15-Minuten- und 1-Stunden-Kerzen über ca. 2 Jahre.
 // Wählt auf Trainingsdaten die beste Variante und bewertet sie NUR auf unbekannten Testdaten.
 import fs from 'fs';
 import { klines, prep, STRATS, sim, stats, f } from './core.mjs';
 const cfg = JSON.parse(fs.readFileSync('config.json', 'utf8')), SC = +process.env.SCALE || 1, K = 6;
 const TFS = [
-  { tf: '15m', htf: '1h', bars: 96, n: 35000 }, // Trend aus 1h, Trade max. 24 h offen
-  { tf: '1h', htf: '4h', bars: 48, n: 8760 }    // Trend aus 4h, Trade max. 48 h offen
+  { tf: '15m', htf: '1h', bars: 96, n: 70000 }, // Trend aus 1h, Trade max. 24 h offen
+  { tf: '1h', htf: '4h', bars: 48, n: 17520 }    // Trend aus 4h, Trade max. 48 h offen
 ];
+const SYMS = [...cfg.symbols, 'BNBUSDT', 'XRPUSDT', 'ADAUSDT'];
 const grid = {
   pullback: { touch: [2, 3], rl: [45], rh: [70], rr: [1.5, 2, 3], buf: [.2, .5], dmin: [.5, 1], dmax: [3] },
   elliott: { fl: [.382, .5], fh: [.786], buf: [.2, .5], dmin: [.5], dmax: [3, 5], minrr: [1.2, 1.8] }
@@ -18,7 +19,7 @@ for (const [st, g] of Object.entries(grid)) {
 }
 async function run(T) {
   const n = Math.round(T.n * SC), tr = new Map(cands.map(c => [c.key, []]));
-  for (const sym of cfg.symbols) {
+  for (const sym of SYMS) {
     const c = (await klines(sym, T.tf, n)).slice(0, -1), h = await klines(sym, T.htf, Math.ceil(n / 4) + 300), P = prep(c, h);
     for (const cd of cands) {
       let cool = 0;
