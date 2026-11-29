@@ -1,108 +1,65 @@
-// Kern: Daten, Indikatoren, Strategien, Simulation. Neue Strategie = neue Funktion in STRATS.
-export const FEE = 0.0008; // 0,08 % pro Trade (Gebühr + Slippage)
-const API = ['https://data-api.binance.vision', 'https://api.binance.com', 'https://api.binance.us'];
-export const f = (n, d = 2) => Number(n).toLocaleString('de-DE', { maximumFractionDigits: d, minimumFractionDigits: d });
-export const day = (t, tz = 'Europe/Vienna') => new Date(t).toLocaleDateString('sv-SE', { timeZone: tz });
+// Live-Bot (nur Demo/Papier). Läuft alle 5 Min per GitHub Actions. Strategie-Wechsel nur nach deiner Freigabe.
+import fs from 'fs';
+import { klines, prep, STRATS, sim, stats, f, day } from './core.mjs';
+const cfg = JSON.parse(fs.readFileSync('config.json', 'utf8')), R = cfg.risk / 100, L = cfg.limits;
+let S; try { S = JSON.parse(fs.readFileSync('state.json', 'utf8')) } catch (e) { S = { T: [], last: {}, tid: 1, proposal: null } }
+const before = JSON.stringify(S), msgs = [];
+S.champ = S.champ ?? cfg.champion;
+const vn = id => (cfg.variants.find(v => v.id == id) || { name: '?' }).name;
+const vs = id => stats(S.T.filter(x => x.v == id && x.r != null).map(x => x.r));
 
-export async function klines(sym, iv, n) {
-  let out = [], end = Date.now();
-  while (out.length < n) {
-    const lim = Math.min(1000, n - out.length); let r = null;
-    for (const b of API) {
-      try { const x = await fetch(`${b}/api/v3/klines?symbol=${sym}&interval=${iv}&limit=${lim}&endTime=${end}`); if (x.ok) { r = await x.json(); break } } catch (e) {}
-    }
-    if (!r || !r.length) break;
-    out = r.map(k => ({ t: k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], ct: k[6] })).concat(out);
-    end = r[0][0] - 1;
-  }
-  if (!out.length) throw new Error('Keine Kursdaten ' + sym);
-  return out;
-}
-export const ema = (a, p) => { const k = 2 / (p + 1); let e = a[0]; return a.map((v, i) => i ? (e = v * k + e * (1 - k)) : e) };
-export function rsi(c, p = 14) {
-  const r = Array(c.length).fill(50); let g = 0, l = 0;
-  for (let i = 1; i < c.length; i++) {
-    const d = c[i] - c[i - 1], u = Math.max(d, 0), w = Math.max(-d, 0);
-    if (i <= p) { g += u / p; l += w / p } else { g = (g * (p - 1) + u) / p; l = (l * (p - 1) + w) / p }
-    if (i >= p) r[i] = l === 0 ? 100 : 100 - 100 / (1 + g / l);
-  }
-  return r;
-}
-export function atr(cs, p = 14) { let a = 0; return cs.map((x, i) => { const t = i ? Math.max(x.h - x.l, Math.abs(x.h - cs[i - 1].c), Math.abs(x.l - cs[i - 1].c)) : x.h - x.l; a = i ? (a * (p - 1) + t) / p : t; return a }) }
-
-const PN = 5; // Pivot-Breite: ein Pivot gilt erst PN Kerzen später als bestätigt (kein Blick in die Zukunft)
-export function prep(c5, c1) {
-  const cc = c5.map(x => x.c), e21 = ema(cc, 21), R = rsi(cc), A = atr(c5);
-  const cl = c1.map(x => x.c), e50 = ema(cl, 50), e200 = ema(cl, 200), tr = []; let j = -1;
-  for (let i = 0; i < c5.length; i++) {
-    while (j + 1 < c1.length && c1[j + 1].ct < c5[i].t) j++;
-    tr.push(j < 0 ? 0 : (cl[j] > e50[j] && e50[j] > e200[j] ? 1 : (cl[j] < e50[j] && e50[j] < e200[j] ? -1 : 0)));
-  }
-  const pv = [];
-  for (let j2 = PN; j2 < c5.length - PN; j2++) {
-    let hi = true, lo = true;
-    for (let k = j2 - PN; k <= j2 + PN; k++) { if (k == j2) continue; if (c5[k].h >= c5[j2].h) hi = false; if (c5[k].l <= c5[j2].l) lo = false }
-    if (hi) pv.push({ j: j2, ty: 'H', p: c5[j2].h, conf: j2 + PN });
-    else if (lo) pv.push({ j: j2, ty: 'L', p: c5[j2].l, conf: j2 + PN });
-  }
-  return { e21, R, A, tr, pv };
-}
-function lastPivots(P, i, n = 3) { // letzte n abwechselnde, bestätigte Pivots
-  let lo = 0, hi = P.pv.length; while (lo < hi) { const m = (lo + hi) >> 1; if (P.pv[m].conf <= i) lo = m + 1; else hi = m }
-  const out = [];
-  for (let k = lo - 1; k >= 0 && out.length < n; k--) { if (!out.length || out[out.length - 1].ty !== P.pv[k].ty) out.push(P.pv[k]) }
-  return out.reverse();
-}
-export const STRATS = {
-  pullback(c, P, i, p) {
-    if (i < 30) return null;
-    const x = c[i], pv = c[i - 1], T = P.tr[i], a = P.A[i], R = P.R[i];
-    if (!T) return null;
-    let touch = false;
-    for (let k = i - p.touch; k < i; k++) { if (T == 1 ? c[k].l <= P.e21[k] : c[k].h >= P.e21[k]) touch = true }
-    if (!touch) return null;
-    const w = c.slice(i - 4, i + 1);
-    if (T == 1 && x.c > P.e21[i] && x.c > pv.h && R > p.rl && R < p.rh) {
-      const sl = Math.min(...w.map(z => z.l)) - p.buf * a, d = x.c - sl;
-      if (d > p.dmin * a && d < p.dmax * a) return { dir: 1, e: x.c, sl, tp: x.c + p.rr * d, t: x.t, rsi: R, k: d / a };
-    }
-    if (T == -1 && x.c < P.e21[i] && x.c < pv.l && R < 100 - p.rl && R > 100 - p.rh) {
-      const sl = Math.max(...w.map(z => z.h)) + p.buf * a, d = sl - x.c;
-      if (d > p.dmin * a && d < p.dmax * a) return { dir: -1, e: x.c, sl, tp: x.c - p.rr * d, t: x.t, rsi: R, k: d / a };
-    }
-    return null;
-  },
-  // Regelbasierte Elliott-Näherung: Welle 1 (P0-P1), Welle 2 korrigiert 50-78,6 % (Fibonacci), Einstieg beim Ausbruch über P1 (Start Welle 3).
-  // Stop unter Ende Welle 2 (Regel: Welle 2 darf Start von Welle 1 nie unterschreiten). Ziel: 1,618 x Welle 1.
-  elliott(c, P, i, p) {
-    if (i < 60) return null;
-    const T = P.tr[i], a = P.A[i], x = c[i]; if (!T) return null;
-    const q = lastPivots(P, i); if (q.length < 3 || i - q[2].conf > 60) return null;
-    const [q0, q1, q2] = q, w1 = Math.abs(q1.p - q0.p), ret = Math.abs(q1.p - q2.p) / w1;
-    if (ret < p.fl || ret > p.fh) return null;
-    if (T == 1 && q0.ty == 'L' && q2.p > q0.p && x.c > q1.p && c[i - 1].c <= q1.p) {
-      const sl = q2.p - p.buf * a, d = x.c - sl, tp = q2.p + 1.618 * w1;
-      if (d > p.dmin * a && d < p.dmax * a && (tp - x.c) / d >= p.minrr) return { dir: 1, e: x.c, sl, tp, t: x.t, rsi: P.R[i], k: d / a };
-    }
-    if (T == -1 && q0.ty == 'H' && q2.p < q0.p && x.c < q1.p && c[i - 1].c >= q1.p) {
-      const sl = q2.p + p.buf * a, d = sl - x.c, tp = q2.p - 1.618 * w1;
-      if (d > p.dmin * a && d < p.dmax * a && (x.c - tp) / d >= p.minrr) return { dir: -1, e: x.c, sl, tp, t: x.t, rsi: P.R[i], k: d / a };
-    }
-    return null;
-  }
-};
-export function sim(c, i, s, maxN = 288) {
-  const d = Math.abs(s.e - s.sl), rr = Math.abs(s.tp - s.e) / d, fee = s.e * FEE / d, end = Math.min(c.length - 1, i + maxN);
-  for (let j = i + 1; j <= end; j++) {
-    const sl = s.dir == 1 ? c[j].l <= s.sl : c[j].h >= s.sl, tp = s.dir == 1 ? c[j].h >= s.tp : c[j].l <= s.tp;
-    if (sl) return { r: -1 - fee, j }; // bei gleichzeitiger Berührung gilt pessimistisch der Stop
-    if (tp) return { r: rr - fee, j };
-  }
-  if (i + maxN <= c.length - 1) return { r: ((c[end].c - s.e) * s.dir) / d - fee, j: end };
+function guard() { // Challenge-Schutz: gibt Grund zurück, wenn offiziell nicht gehandelt werden darf
+  const off = S.T.filter(x => x.off), cl = off.filter(x => x.r != null).sort((a, b) => a.xt - b.xt);
+  let eq = 0, pk = 0, dd = 0; for (const x of cl) { eq += x.r * R; pk = Math.max(pk, eq); dd = Math.max(dd, pk - eq) }
+  const td = day(Date.now(), cfg.tz), today = cl.filter(x => day(x.xt, cfg.tz) == td).reduce((a, x) => a + x.r * R, 0);
+  let streak = 0; for (let i = cl.length - 1; i >= 0 && cl[i].r <= 0; i--) streak++;
+  if (dd >= L.maxDD / 100) return 'Drawdown-Limit erreicht (Bot bleibt aus, bis du es freigibst)';
+  if (today <= -L.dailyLoss / 100) return 'Tagesverlust-Limit';
+  if (streak >= L.pauseAfter && Date.now() - cl[cl.length - 1].xt < L.pauseHours * 36e5) return 'Pause nach Verlustserie';
+  if (off.filter(x => x.r == null).length >= L.maxOpen) return 'Max. offene Trades';
   return null;
 }
-export function stats(rs) {
-  const n = rs.length, w = rs.filter(r => r > 0).length, sum = rs.reduce((a, b) => a + b, 0);
-  const gw = rs.filter(r => r > 0).reduce((a, b) => a + b, 0), gl = -rs.filter(r => r <= 0).reduce((a, b) => a + b, 0);
-  return { n, w, sum, avg: n ? sum / n : 0, pf: gl ? gw / gl : (gw ? 99 : 0) };
+if (cfg.approve && S.proposal && cfg.approve === S.proposal.id) { S.champ = S.proposal.variant; msgs.push(`Freigegeben: ${vn(S.champ)} ist jetzt Champion.`); S.proposal = null }
+
+for (const sym of cfg.symbols) {
+  let c5, c1; try { [c5, c1] = await Promise.all([klines(sym, '5m', 400), klines(sym, '1h', 500)]) } catch (e) { console.log(e.message); continue }
+  const c = c5[c5.length - 1].ct > Date.now() ? c5.slice(0, -1) : c5, P = prep(c, c1);
+  for (const x of S.T.filter(x => x.sym == sym && x.r == null)) {
+    const i = c.findIndex(k => k.t == x.t);
+    if (i < 0) { x.r = 0; x.xt = Date.now(); continue }
+    const o = sim(c, i, x); if (o) { x.r = o.r; x.xt = c[o.j].t }
+  }
+  const lastT = S.last[sym], st0 = lastT ? c.findIndex(k => k.t > lastT) : c.length - 1;
+  if (st0 >= 0) for (const v of cfg.variants) {
+    let bu = -1; for (const x of S.T.filter(x => x.sym == sym && x.v == v.id)) bu = Math.max(bu, x.r == null ? Infinity : x.xt);
+    for (let i = Math.max(st0, 60); i < c.length; i++) {
+      if (c[i].t <= bu) continue;
+      const s = STRATS[v.strat](c, P, i, v.p); if (!s) continue;
+      const g = v.id == S.champ ? guard() : 'shadow', off = g === null, o = sim(c, i, s);
+      const x = { id: S.tid++, v: v.id, sym, ...s, r: o ? o.r : null, xt: o ? c[o.j].t : null, off };
+      S.T.push(x); bu = o ? x.xt : Infinity;
+      if (off && i >= c.length - 3) msgs.push(`${x.dir == 1 ? 'LONG' : 'SHORT'} ${sym} (${vn(v.id)})\nEinstieg ${f(x.e, x.e < 10 ? 4 : 2)}, Stop ${f(x.sl, x.e < 10 ? 4 : 2)}, Ziel ${f(x.tp, x.e < 10 ? 4 : 2)}\nRisiko ${cfg.risk} % = ${f(cfg.acct * R, 0)} $`);
+      else if (v.id == S.champ && g && g !== 'shadow' && S.gmsg !== g) { msgs.push('Schutz aktiv: ' + g); S.gmsg = g }
+    }
+  }
+  S.last[sym] = c[c.length - 1].t;
 }
+// Vorschlag statt automatischem Wechsel
+const cs = vs(S.champ);
+for (const v of cfg.variants) {
+  if (v.id == S.champ) continue; const s = vs(v.id);
+  if (s.n >= cfg.evo.minTrades && s.avg > 0 && s.avg > cs.avg + cfg.evo.minEdge && (!S.proposal || S.proposal.variant != v.id)) {
+    S.proposal = { id: 'P' + Date.now().toString(36), variant: v.id };
+    msgs.push(`Vorschlag: ${v.name} statt ${vn(S.champ)}. Ø ${f(s.avg)} R über ${s.n} Trades (Champion ${f(cs.avg)} R). Zum Freigeben in config.json "approve": "${S.proposal.id}" setzen.`);
+  }
+}
+const hr = +new Date().toLocaleString('en-GB', { hour: '2-digit', hour12: false, timeZone: cfg.tz }), td = day(Date.now(), cfg.tz);
+if (hr >= 21 && S.rep != td) {
+  S.rep = td; const t = S.T.filter(x => x.off && x.r != null && day(x.xt, cfg.tz) == td), s = stats(t.map(x => x.r));
+  msgs.push(`Tagesbilanz ${td}: ${s.n} Trades, ${f(s.sum)} R = ${f(s.sum * cfg.risk, 1)} % Konto.`);
+}
+if (S.T.length > 3000) S.T = S.T.slice(-2500);
+const t = process.env.NTFY_TOPIC;
+if (t && msgs.length) try { await fetch('https://ntfy.sh/' + t, { method: 'POST', headers: { Title: 'Trading-Bot' }, body: msgs.join('\n\n') }) } catch (e) {}
+if (JSON.stringify(S) !== before) fs.writeFileSync('state.json', JSON.stringify(S));
+console.log('fertig', new Date().toISOString(), msgs.length);
