@@ -33,7 +33,7 @@ async function run(T) {
     console.log(T.tf, sym, 'fertig', c.length, 'Kerzen');
   }
   const all = [...tr.values()].flat().map(x => x.t); if (!all.length) return { tf: T.tf, verdict: 'Keine Trades gefunden' };
-  const t0 = Math.min(...all), t1 = Math.max(...all), step = (t1 - t0) / K;
+  const t0 = all.reduce((a, b) => Math.min(a, b), Infinity), t1 = all.reduce((a, b) => Math.max(a, b), -Infinity), step = (t1 - t0) / K;
   const rs = (key, a, b) => tr.get(key).filter(x => x.t >= a && x.t < b).map(x => x.r), oos = [], rows = [];
   for (let k = 3; k < K; k++) {
     const a = t0 + k * step, b = a + step + 1; let best = null;
